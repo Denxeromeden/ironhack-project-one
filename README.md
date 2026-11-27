@@ -1,157 +1,230 @@
-<!-- © 2024 | Ironhack -->
+# Multi-Stack Voting Application on AWS
 
----
+A containerized voting application deployed across two AWS Availability Zones. Terraform provisions the AWS infrastructure and generates the Ansible inventory; Ansible connects to private EC2 instances through AWS Systems Manager Session Manager and deploys the services with Docker Compose.
 
-# Multi-Stack Voting Application
+The main infrastructure component is a two-node PostgreSQL cluster managed by Patroni. A three-member etcd quorum coordinates the cluster, and HAProxy routes database writes to the current primary. The voting application provides a workload for exercising the infrastructure.
 
-**Welcome to your DevOps practice project!** This repository hosts a multi-stack voting application composed of several services, each implemented in a different language and technology stack. The goal is to help you gain experience with containerization, orchestration, and running a distributed set of services—both individually and as part of a unified system.
+## Architecture
 
-This application, while simple, uses multiple components commonly found in modern distributed architectures, giving you hands-on practice in connecting services, handling containers, and working with basic infrastructure automation.
+```mermaid
+flowchart TD
+    USER\[Users] --> DNS\[Route 53]
+    DNS --> ALB\[Internet-facing ALB\\nHTTPS / ACM]
+    ALB -->|/ and /vote| VOTE\[Flask vote app]
+    ALB -->|/result and /result/\*| RESULT\[Node.js result app]
 
-## Application Overview
+    VOTE -->|same-AZ| REDIS\[(Redis queue)]
+    REDIS --> WORKER\[.NET worker]
+    WORKER -->|PostgreSQL writes| HAP\[HAProxy]
+    HAP -->|current Patroni primary| PG\[(PostgreSQL\\n2 nodes across AZs)]
+    RESULT -->|same-AZ read| PG
+    PG <-->|DCS / quorum| ETCD\[(etcd\\n2 DB nodes + HAProxy host)]
 
-The voting application includes:
-
-- **Vote (Python)**: A Python Flask-based web application where users can vote between two options.
-- **Redis (in-memory queue)**: Collects incoming votes and temporarily stores them.
-- **Worker (.NET)**: A .NET 10-based service that consumes votes from Redis and persists them into a database.
-- **Postgres (Database)**: Stores votes for long-term persistence.
-- **Result (Node.js)**: A Node.js/Express web application that displays the vote counts in real time.
-
-### Why This Setup?
-
-The goal is to introduce you to a variety of languages, tools, and frameworks in one place. This is **not** a perfect production design. Instead, it’s intentionally diverse to help you:
-
-- Work with multiple runtimes and languages (Python, Node.js, .NET).
-- Interact with services like Redis and Postgres.
-- Containerize applications using Docker.
-- Use Docker Compose to orchestrate and manage multiple services together.
-
-By dealing with this “messy” environment, you’ll build real-world problem-solving skills. After this project, you should feel more confident tackling more complex deployments and troubleshooting issues in containerized, multi-service setups.
-
----
-
-## How to Run Each Component
-
-### Running the Vote Service (Python) Locally (No Docker)
-
-1. Ensure you have Python 3.15 installed (the version the Docker image uses).
-2. Navigate to the `vote` directory:
-   ```bash
-   cd vote
-   pip install -r requirements.txt
-   PORT=8000 python app.py
-   ```
-   Access the vote interface at [http://localhost:8000](http://localhost:8000). The app listens on port 80 unless `PORT` is set, and on Linux ports below 1024 normally need root.
-
-### Running Redis Locally (No Docker)
-
-1. Install Redis on your system ([https://redis.io/docs/getting-started/](https://redis.io/docs/getting-started/)).
-2. Start Redis:
-   ```bash
-   redis-server
-   ```
-   Redis will be available at `localhost:6379`.
-
-### Running the Worker (C#/.NET) Locally (No Docker)
-
-1. Ensure the .NET 10 SDK is installed (the version the Docker image uses).
-2. Navigate to `worker`:
-   ```bash
-   cd worker
-   dotnet restore
-   dotnet run
-   ```
-   The worker will attempt to connect to Redis and Postgres when available.
-
-### Running Postgres Locally (No Docker)
-
-1. Install Postgres from [https://www.postgresql.org/download/](https://www.postgresql.org/download/).
-2. Start Postgres, note the username and password (default `postgres`/`postgres`):
-   ```bash
-   # On many systems, Postgres runs as a service once installed.
-   ```
-   Postgres will be available at `localhost:5432`.
-
-### Running the Result Service (Node.js) Locally (No Docker)
-
-1. Ensure Node.js 18+ is installed.
-2. Navigate to `result`:
-   ```bash
-   cd result
-   npm install
-   node server.js
-   ```
-   Access the results interface at [http://localhost:4000](http://localhost:4000).
-
-**Note:** To get the entire system working end-to-end (i.e., votes flowing through Redis, processed by the worker, stored in Postgres, and displayed by the result app), you’ll need to ensure each component is running and that connection strings or environment variables point to the correct services.
-
----
-
-## Running the Entire Stack in Docker
-
-### Building and Running Individual Services
-
-You can build each service with Docker and run them individually:
-
-- **Vote (Python)**:
-  ```bash
-  docker build -t myorg/vote:latest ./vote
-  docker run --name vote -p 8080:80 myorg/vote:latest
-  ```
-  Visit [http://localhost:8080](http://localhost:8080).
-
-- **Redis** (official image, no build needed):
-  ```bash
-  docker run --name redis -p 6379:6379 redis:alpine
-  ```
-
-- **Worker (.NET)**:
-  ```bash
-  docker build -t myorg/worker:latest ./worker
-  docker run --name worker myorg/worker:latest
-  ```
-  
-- **Postgres**:
-  ```bash
-  docker run --name db -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:18-alpine
-  ```
-
-- **Result (Node.js)**:
-  ```bash
-  docker build -t myorg/result:latest ./result
-  docker run --name result -p 8081:80 myorg/result:latest
-  ```
-  Visit [http://localhost:8081](http://localhost:8081).
-
-### Using Docker Compose
-
-Before the first start, create a file named `.env` next to `docker-compose.yml` with one line, `DB_PASSWORD=` followed by a password of your choice (letters and digits only). Save it as plain text with exactly that name. Do not commit this file. Compose will not start without it, and to change the password later run `docker compose down -v` first.
-
-The easiest way to run the entire stack is via Docker Compose. From the project root directory:
-
-```bash
-docker compose up
+    TF\[Terraform] --> AWS\[AWS VPC · subnets · EC2 · ALB · NAT · IAM]
+    TF --> INV\[ansible/inventory.ini]
+    INV --> ANS\[Ansible]
+    ANS -->|SSH through SSM Session Manager| EC2\[Private EC2 instances]
 ```
 
-This will:
+* The VPC spans two Availability Zones by default. Each AZ has frontend, backend and database subnets; the ALB uses public subnets. A regional NAT Gateway provides outbound access from private subnets.
+* Frontend and backend instances, both PostgreSQL nodes and the HAProxy host have no public IP addresses.
+* The internet-facing ALB terminates HTTPS with an ACM certificate. HTTP is redirected to HTTPS; `/result` and `/result/\*` go to the result service, while other application paths go to the vote service.
+* Each frontend connects to the Redis and PostgreSQL host in its own AZ (to reduce cross AZ costs). The .NET worker consumes votes from Redis and sends database writes through HAProxy.
+* Patroni manages two PostgreSQL nodes across AZs. The two database hosts and the HAProxy host form the three-member etcd quorum.
+* Terraform creates the EC2 key pair, attaches an SSM-managed instance role and writes the generated Ansible inventory. Ansible uses the inventory's EC2 instance IDs to open SSM sessions; no direct public SSH access is required.
 
-- Pull the prebuilt `pokfinner/vote`, `pokfinner/result` and `pokfinner/worker` images and run them. To run your own code instead, uncomment the `build:` lines in `docker-compose.yml`, indent them to line up with `image:`, and start with `docker compose up --build`.
-- Run Redis and Postgres from their official images.
-- Set up networks, volumes, and environment variables so all services can communicate.
+## Services
 
-Visit [http://localhost:8080](http://localhost:8080) to vote and [http://localhost:8081](http://localhost:8081) to see results.
+|Component|Implementation|Responsibility|
+|-|-|-|
+|Vote|Python 3.12 / Flask / Gunicorn|Accepts votes and pushes them to Redis|
+|Redis|Redis 8.8.3|Queues votes; uses AOF and a Docker volume for persistence|
+|Worker|.NET 10|Consumes queued votes and writes them to PostgreSQL|
+|PostgreSQL|PostgreSQL 18.6 / Patroni 4.1.5|Stores votes and manages the two-node HA cluster|
+|etcd|etcd 3.5.17|Provides Patroni's distributed configuration store and quorum|
+|HAProxy|HAProxy 3.4.4|Routes database write connections to the current Patroni primary|
+|Result|Node.js 26 / Express / Socket.IO|Reads vote totals and broadcasts updates to connected clients|
 
----
+The result service polls PostgreSQL and publishes updated counts to connected clients. It reads from the database node in its own AZ; writes from the worker go through HAProxy.
 
-## Notes on Platforms (arm64 vs amd64)
+## Prerequisites
 
-If you’re on an arm64 machine (e.g., Apple Silicon M1/M2) and encounter issues with images or dependencies that assume amd64, you can use Docker `buildx`:
+* An AWS account and AWS CLI credentials with permission to provision the required VPC, EC2, IAM, ALB, Route 53, ACM and S3 resources, and to start SSM sessions to the instances.
+* Terraform CLI compatible with `\~> 1.7` and the AWS provider constraint `\~> 6.0`.
+* An existing public Route 53 hosted zone for the application domain. Terraform requests and validates an ACM certificate and creates the application DNS record; it does not create the hosted zone.
+* An Ansible control machine with Ansible, the AWS CLI and the AWS Systems Manager Session Manager plugin.
+* The `community.docker` Ansible collection. The playbooks use its `docker\_compose\_v2` module.
+
+Install the collection:
 
 ```bash
-docker buildx build --platform linux/amd64 -t myorg/worker:latest ./worker
+ansible-galaxy collection install community.docker
 ```
 
-This ensures the image is built for the desired platform.
+The EC2 instances receive an instance profile with `AmazonSSMManagedInstanceCore`. The Ansible controller needs AWS credentials that can start SSM sessions, and the instances must be online and managed by Systems Manager.
 
----
+## Deploy to AWS
+
+### 1\. Configure Terraform inputs
+
+Create `terraform/terraform.tfvars` (it is ignored by Git). Set the domain to a name covered by an existing public Route 53 hosted zone:
+
+```hcl
+aws\_region   = "us-east-1"
+unique\_id    = "<globally-unique-suffix>"
+env\_tag      = "dev"
+ssh\_key\_name = "keyname"
+ssh\_key\_path = "<local-directory-for-generated-key>/"
+app\_url      = "vote.example.com"
+zone\_name    = "example.com"
+```
+
+`ssh\_key\_path` must be a writable local directory and should end with a path separator. Terraform writes the generated private key as `<ssh\_key\_path><ssh\_key\_name>.pem`. Make sure this is the same key file configured for Ansible in the next section. The default AMI is Amazon Linux 2023 ARM64 and the default EC2 instance types are `t4g.small`; change the instance types or AZs in `terraform.tfvars` when required. By default Terraform selects two available AZs in the configured region.
+
+### 2\. Create the Terraform state bucket
+
+The `terraformbackend` stack creates the S3 bucket used for the main `terraform/` stack's remote state. This bootstrap stack uses local Terraform state. This bucket is for Terraform state only; Ansible does not use an S3 file-transfer bucket.
+
+Use the same region and unique suffix as the main stack:
+
+```bash
+terraform -chdir=terraformbackend init
+terraform -chdir=terraformbackend plan \\
+  -var="aws\_region=us-east-1" \\
+  -var="unique\_id=<same-unique-suffix>" \\
+  -out=backend.tfplan
+terraform -chdir=terraformbackend apply backend.tfplan
+```
+
+The bucket is named `terraform-state-bucket-<unique\_id>` and must be globally unique in S3. Keep the local state file for this bootstrap stack safe.
+
+### 3\. Provision the AWS infrastructure
+
+Initialize the main stack with the bucket created above, then review and apply the plan:
+
+```bash
+STATE\_BUCKET="$(terraform -chdir=terraformbackend output -raw bucket-name)"
+
+terraform -chdir=terraform init \\
+  -backend-config="bucket=${STATE\_BUCKET}" \\
+  -backend-config="key=ironhack-project-one/terraform.tfstate" \\
+  -backend-config="region=us-east-1" \\
+  -backend-config="encrypt=true" \\
+  -backend-config="use_lockfile=true" \\
+
+terraform -chdir=terraform plan -out=infra.tfplan
+terraform -chdir=terraform apply infra.tfplan
+```
+
+Terraform creates the VPC and subnet layout, regional NAT Gateway, EC2 instances, security groups, ALB, ACM certificate, Route 53 record, IAM instance profile and EC2 key pair. It also generates `ansible/inventory.ini` from the created instances. The inventory includes the `frontend`, `backend`, `database`, `ha\_proxy` and `etcd` groups, and uses EC2 instance IDs as `ansible\_host` values for SSM access.
+
+The Route 53 hosted zone named by `zone\_name` must already exist and be authoritative for `app\_url`. Certificate issuance waits for DNS validation. Review Terraform plans before applying; the ALB, NAT Gateway and EC2 instances incur AWS charges while running.
+
+### 4\. Configure Ansible and SSM access
+
+Terraform generates the inventory; Ansible does not discover instances through an inventory plugin. The `ansible/ansible.cfg` file points to `./inventory.ini`, which is generated during Terraform apply and is ignored by Git.
+
+Create `ansible/group\_vars/all.yml` locally. The `group\_vars/` directory is ignored by Git. The connection settings below use Ansible's SSH transport with an AWS Systems Manager Session Manager `ProxyCommand`:
+
+```yaml
+# SSH access through AWS Systems Manager Session Manager
+
+ansible\_ssh\_private\_key\_file: "\~/.ssh/<ec2-key-name>.pem"
+
+ansible\_python\_interpreter: /usr/bin/python3
+
+ansible\_user: ec2-user
+
+ansible\_ssh\_common\_args: >-
+
+&#x20; -o StrictHostKeyChecking=no
+
+&#x20; -o ProxyCommand="aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters 'portNumber=%p'"
+
+
+
+\# Application configuration
+
+redis\_port: 6379
+
+pg\_port: 5432
+
+pg\_user: postgres
+
+pg\_pass: "{{ vault\_pg\_pass }}"
+
+pg\_db: postgres
+
+pg\_replication\_pass: "{{ vault\_pg\_replication\_pass }}"
+
+result\_port: 80
+
+```
+
+`ansible\_ssh\_private\_key\_file` must point to the private key generated by Terraform (or to the matching key configured in Terraform). The `ProxyCommand` starts an SSM `AWS-StartSSHSession` session to the EC2 instance ID supplied as `%h`; the SSH connection is carried inside that tunnel. This is **not** the `amazon.aws.aws\_ssm` Ansible connection plugin. There is no direct inbound SSH connection from the controller, no public SSH endpoint, and no S3 bucket for Ansible transfers. The local AWS CLI and Session Manager plugin are used to establish the tunnel.
+
+The sample values above reflect the current development configuration. Replace the database and replication passwords for any deployment beyond a disposable demo. `StrictHostKeyChecking=no` is also a convenience setting, not a recommended production host-verification policy.
+
+Run the playbooks from the `ansible/` directory. Deploy in this order:
+
+```bash
+cd ansible
+
+# Install Docker Engine and its Compose/Buildx plugins on all EC2 hosts
+ansible-playbook main.yml
+
+# Start the three-member etcd quorum
+ansible-playbook etcd.yml
+
+# Deploy and validate the Patroni PostgreSQL nodes
+ansible-playbook database.yml
+
+# Configure and validate the HAProxy PostgreSQL write endpoint
+ansible-playbook haproxy.yml
+
+# Deploy Redis and the .NET vote worker on backend hosts
+ansible-playbook backend.yml
+
+# Deploy the vote and result web applications on frontend hosts
+ansible-playbook frontend.yml
+```
+
+`etcd.yml` defaults `etcd\_initial\_cluster\_state` to `new` for the first cluster bootstrap. For subsequent runs against the existing etcd cluster, pass `-e etcd\_initial\_cluster\_state=existing`. The database playbook deploys PostgreSQL nodes one at a time, checks Patroni readiness and cluster membership, and does not delete or reinitialize existing PostgreSQL volumes.
+
+## Access the application
+
+After the ALB targets are healthy and the Route 53 record has propagated:
+
+* Vote: `https://<app\_url>/` or `https://<app\_url>/vote`
+* Results: `https://<app\_url>/result`
+
+The ALB redirects HTTP to HTTPS. It sends `/result` and `/result/\*` to the Node.js service and other application paths to the Flask vote service.
+
+## Repository layout
+
+|Path|Contents|
+|-|-|
+|`terraformbackend/`|S3 bucket bootstrap for the main Terraform remote state; this stack itself uses local state|
+|`terraform/`|VPC, subnets, EC2, security groups, ALB, ACM, Route 53, IAM, generated SSH key and Ansible inventory|
+|`terraform/templates/`|Terraform template used to generate the Ansible inventory|
+|`ansible/`|Docker setup and deployment playbooks for etcd, Patroni, HAProxy, backend and frontend roles|
+|`ansible/templates/`|Environment files, Patroni configuration and HAProxy configuration templates|
+|`ansible/group\_vars/`|Local Ansible variables; ignored by Git and created by the operator|
+|`compose.\*.yml`|Per-role Docker Compose definitions copied to EC2 hosts by Ansible|
+|`vote/`|Flask voting application, templates, static assets and Dockerfile|
+|`worker/`|.NET vote consumer and Dockerfile|
+|`result/`|Node.js result application, web assets and Dockerfile|
+|`healthchecks/`|Redis and PostgreSQL-related container health checks|
+|`Dockerfile.patroni`|Custom PostgreSQL image with Patroni installed|
+
+The Compose files are per-host deployment definitions used by Ansible; there is no root Compose file that starts the complete multi-AZ topology locally. The main deployment path is Terraform followed by Ansible.
+
+## Main limitations
+
+This is an infrastructure and automation learning project, not a production-ready voting platform. The following limitations are conscious scope decisions:
+
+* **Security is not comprehensively addressed.** The project includes basic network separation, TLS at the ALB and SSM-based instance access, but it is not a full security-hardened design. The example database credentials and disabled SSH host-key verification must be revisited before production use. Terraform also generates the EC2 SSH key with `tls\_private\_key`, so its private material is stored in Terraform state; protect the state and generated key files accordingly.
+* **The read path has no database failover.** Patroni manages primary election and HAProxy routes writes to the active primary. The result service reads directly from the PostgreSQL node in its own AZ; it has no configured fallback to another node if that read target becomes unavailable.
+* **Application capacity is fixed.** The ALB distributes traffic across the provisioned frontend instances, but there is no EC2 Auto Scaling group or automatic application scaling. Terraform creates a fixed set of hosts based on the configured AZs and instance types.
+* **The application is intentionally simple and not performance-optimized.** It is a small workload for demonstrating service communication, container deployment and database availability, not an optimized or load-tested application.
+
