@@ -79,7 +79,7 @@ app\_url      = "vote.example.com"
 zone\_name    = "example.com"
 ```
 
-`ssh\_key\_path` must be a writable local directory and should end with a path separator. Terraform writes the generated private key as `<ssh\_key\_path><ssh\_key\_name>.pem`. Make sure this is the same key file configured for Ansible in the next section. The default AMI is Amazon Linux 2023 ARM64 and the default EC2 instance types are `t4g.small`; change the instance types or AZs in `terraform.tfvars` when required. By default Terraform selects two available AZs in the configured region.
+`ssh\_key\_path` must be a writable local directory and should end with a path separator. Terraform writes the generated private key as `<ssh\_key\_path><ssh\_key\_name>.pem`. Make sure this is the same key file configured for Ansible in the next section. The default AMI is Amazon Linux 2023 ARM64 and the default EC2 instance types are `t4g.small` (ARM64 tends to be cheaper, make sure to size the instances appropriately to avoid intermittent failures on setup or when running); change the instance types or AZs in `terraform.tfvars` when required. By default Terraform selects two available AZs in the configured region.
 
 ### 2\. Create the Terraform state bucket
 
