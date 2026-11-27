@@ -8,22 +8,22 @@ The main infrastructure component is a two-node PostgreSQL cluster managed by Pa
 
 ```mermaid
 flowchart TD
-    USER\[Users] --> DNS\[Route 53]
-    DNS --> ALB\[Internet-facing ALB\\nHTTPS / ACM]
-    ALB -->|/ and /vote| VOTE\[Flask vote app]
-    ALB -->|/result and /result/\*| RESULT\[Node.js result app]
+    USER[Users] --> DNS[Route 53]
+    DNS --> ALB[Internet-facing ALB\nHTTPS / ACM]
+    ALB -->|/ and /vote| VOTE[Flask vote app]
+    ALB -->|/result and /result/*| RESULT[Node.js result app]
 
-    VOTE -->|same-AZ| REDIS\[(Redis queue)]
-    REDIS --> WORKER\[.NET worker]
-    WORKER -->|PostgreSQL writes| HAP\[HAProxy]
-    HAP -->|current Patroni primary| PG\[(PostgreSQL\\n2 nodes across AZs)]
+    VOTE -->|same-AZ| REDIS[(Redis queue)]
+    REDIS --> WORKER[.NET worker]
+    WORKER -->|PostgreSQL writes| HAP[HAProxy]
+    HAP -->|current Patroni primary| PG[(PostgreSQL\n2 nodes across AZs)]
     RESULT -->|same-AZ read| PG
-    PG <-->|DCS / quorum| ETCD\[(etcd\\n2 DB nodes + HAProxy host)]
+    PG <-->|DCS / quorum| ETCD[(etcd\n2 DB nodes + HAProxy host)]
 
-    TF\[Terraform] --> AWS\[AWS VPC · subnets · EC2 · ALB · NAT · IAM]
-    TF --> INV\[ansible/inventory.ini]
-    INV --> ANS\[Ansible]
-    ANS -->|SSH through SSM Session Manager| EC2\[Private EC2 instances]
+    TF[Terraform] --> AWS[AWS VPC · subnets · EC2 · ALB · NAT · IAM]
+    TF --> INV[ansible/inventory.ini]
+    INV --> ANS[Ansible]
+    ANS -->|SSH through SSM Session Manager| EC2[Private EC2 instances]
 ```
 
 * The VPC spans two Availability Zones by default. Each AZ has frontend, backend and database subnets; the ALB uses public subnets. A regional NAT Gateway provides outbound access from private subnets.
